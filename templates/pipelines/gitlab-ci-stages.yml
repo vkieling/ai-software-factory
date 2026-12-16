@@ -1,0 +1,109 @@
+# Factory run: GitLab CI child pipeline with the stages. Install as <factory>/ci/factory-stages.yml;
+# started only by the factory-run trigger job in <factory>/ci/factory-run.yml, so its
+# `workflow:`/`stages:`/`default:` never touch the product's CI.
+#
+# Passing state between jobs: the workspace (product repos + .factory/) must survive from
+# prepare to deliver. Two setups, pick one (factory-runner records it in runner-notes.md):
+#   A. Shell executor on the factory machine (recommended): FACTORY_WS is a fixed directory
+#      outside the CI build dir (answers runner.workspace), so every job sees the same repos and
+#      .factory/; the parent's resource_group keeps other runs out. Build trees stay warm.
+#   B. Docker or ephemeral runners: one job runs all stages via runner/loop.sh (see the
+#      commented `factory-all` job) and the run record is uploaded as an artifact.
+# Factory scripts need python3 + PyYAML on the runner (report, factory-check).
+# Each job copies $FACTORY_WS/.factory to ./factory-record so the record is a job artifact.
+# Secrets are masked, protected CI variables visible to every job; each job unsets the ones its
+# stage must not see (docs/13-security.md). See docs/02-architecture.md, docs/03-runners.md.
+
+stages: [intake, prepare, implement, build, verify, review, deliver, report]
+
+default:
+  tags: [factory]                     # runner(s) on the factory machine
+  interruptible: false                # never auto-cancel a run
+  timeout: 2h                         # build + tests x2 + fix rounds
+
+variables:
+  MODE: new                           # new | rework
+  FACTORY_DRY_RUN: "0"                # prepare derives .factory/mode (real | dry-run | rework) from this and MODE
+  FACTORY_DIR: $CI_PROJECT_DIR/factory   # factory folder in this checkout ($CI_PROJECT_DIR in a separate factory repo)
+  FACTORY_WS: /srv/factory-ws         # answers runner.workspace (setup A)
+  FACTORY_RUN_ID: $CI_PARENT_PIPELINE_ID-$CI_PIPELINE_ID
+  FACTORY_RUNTIME: opencode
+  REVIEW_MAX_FIX_ROUNDS: "2"          # set by factory-review (review.max_rounds)
+  NO_TOKENS: "-u TRACKER_TOKEN -u GIT_READ_TOKEN -u GIT_BOT_TOKEN"
+
+.record:
+  before_script:                      # run mode for deliver/report, once prepare has written it
+    - if [ -f "$FACTORY_WS/.factory/mode" ]; then export FACTORY_MODE="$(cat "$FACTORY_WS/.factory/mode")"; fi
+  after_script:
+    - rm -rf factory-record && cp -R "$FACTORY_WS/.factory" factory-record 2>/dev/null || true
+    - rm -rf factory-record/agent factory-record/askpass.sh factory-record/agent.env
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths: [factory-record/]
+
+intake:
+  stage: intake
+  extends: .record
+  script:
+    - rm -rf "$FACTORY_WS/.factory" && mkdir -p "$FACTORY_WS/.factory/logs"
+    - env -u GIT_READ_TOKEN -u GIT_BOT_TOKEN -u MODEL_API_KEY $FACTORY_DIR/runner/intake.sh "$TICKET" "$MODE"
+
+prepare:
+  stage: prepare
+  extends: .record
+  script:
+    - env -u TRACKER_TOKEN -u GIT_BOT_TOKEN -u MODEL_API_KEY $FACTORY_DIR/runner/prepare.sh
+
+rework-collect:                       # rework only: unresolved MR threads -> .factory/threads.json
+  stage: prepare
+  extends: .record
+  needs: [prepare]
+  rules: [{ if: '$MODE == "rework"' }]
+  script:
+    - env -u TRACKER_TOKEN -u GIT_BOT_TOKEN -u MODEL_API_KEY $FACTORY_DIR/runner/rework-collect.sh
+
+implement:                            # MODEL_API_KEY only from here to review
+  stage: implement
+  extends: .record
+  script:
+    - env $NO_TOKENS $FACTORY_DIR/runner/implement.sh
+
+build:
+  stage: build
+  extends: .record
+  script:
+    - env $NO_TOKENS $FACTORY_DIR/runner/build.sh --max-fix-rounds 2
+
+verify:
+  stage: verify
+  extends: .record
+  script:
+    - env $NO_TOKENS $FACTORY_DIR/runner/verify.sh --max-fix-rounds 2   # integration, device/e2e
+
+review:
+  stage: review
+  extends: .record
+  script:
+    - env $NO_TOKENS $FACTORY_DIR/runner/review.sh --max-fix-rounds "${REVIEW_MAX_FIX_ROUNDS:-2}"
+
+deliver:                              # GIT_BOT_TOKEN only here; never merges
+  stage: deliver
+  extends: .record
+  script:
+    - env -u TRACKER_TOKEN -u GIT_READ_TOKEN -u MODEL_API_KEY $FACTORY_DIR/runner/deliver.sh
+
+report:
+  stage: report
+  extends: .record
+  when: always
+  script:
+    - env $NO_TOKENS -u MODEL_API_KEY $FACTORY_DIR/runner/report.sh
+
+# Setup B (docker/ephemeral runners): replace the jobs above with this one.
+# factory-all:
+#   stage: implement
+#   extends: .record
+#   variables: { FACTORY_WS: $CI_PROJECT_DIR/ws }
+#   script:
+#     - $FACTORY_DIR/runner/loop.sh       # all stages, report on exit; lock = parent resource_group

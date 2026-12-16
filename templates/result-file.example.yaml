@@ -1,0 +1,20 @@
+# Example .factory/result.yaml (validates against result-file.schema.yaml)
+status: done
+summary: >
+  Retry loading settings when the backend is slow at startup. The loader now
+  retries up to three times with a short back-off, so the first call after
+  startup returns the configured value instead of the default.
+repos_changed: [service]
+assumptions:
+  - "Three retries with 200 ms back-off: the spec gives no values; matches the client's other retry policy."
+acceptance_inferred:
+  - The first settings call after startup returns the configured value when the backend answers within one second
+verification:
+  - command: "<unit test command> SettingsLoaderTest"
+    result: passed
+    note: "Regression test failed before the fix."
+contract_changes: []
+blocked_reason: null
+followups:
+  - The cache loader has a similar startup race; not part of this ticket.
+review_responses: []

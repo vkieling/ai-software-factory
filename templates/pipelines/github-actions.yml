@@ -1,0 +1,139 @@
+# Factory run: GitHub Actions skeleton. Install as .github/workflows/factory-run.yml.
+# One workflow run = one factory run for one ticket, in one job (the workspace with the product
+# repos and .factory/ must survive from prepare to deliver). Each step calls one stage script
+# $FACTORY_DIR/runner/<stage>.sh (reference scripts: templates/runner/). Secret names and rules:
+# docs/03-runners.md "Secrets", docs/13-security.md. Stage model: docs/02-architecture.md.
+#
+# Placeholders filled by factory-runner from setup/answers.yaml:
+#   runs-on          runner.hosting: hosted -> ubuntu-latest; self-hosted -> [self-hosted, factory]
+#   FACTORY_DIR      in-repo factory: its folder (e.g. factory); separate factory repo: factory
+#                    (checked out into that path below, product repos cloned beside it)
+#   setup steps      language toolchains of assess.languages, agent runtime of runner.runtime
+#   timeout-minutes  build + tests x2 + fix rounds
+name: factory-run
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticket: { description: "Ticket key", required: true }
+      mode: { description: "new | rework", default: new }
+      dry_run: { description: "Dry run: no model calls, no push, no PR", type: boolean, default: false }
+
+# One run per ticket at a time; never cancel a running factory run (it may be mid-push).
+concurrency:
+  group: factory-${{ inputs.ticket }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read            # delivery pushes with its own bot token, not GITHUB_TOKEN
+
+env:
+  TICKET: ${{ inputs.ticket }}
+  MODE: ${{ inputs.mode }}
+  FACTORY_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+  # Run mode, written to .factory/mode by prepare; read by deliver and report.
+  FACTORY_MODE: ${{ inputs.dry_run && 'dry-run' || (inputs.mode == 'rework' && 'rework' || 'real') }}
+  FACTORY_DIR: factory                  # see header
+  FACTORY_WS: ${{ github.workspace }}   # answers runner.workspace; repos side by side + .factory/
+  FACTORY_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+  FACTORY_RUNTIME: opencode             # opencode | claude-code | codex
+  REVIEW_MAX_FIX_ROUNDS: "2"            # set by factory-review (review.max_rounds)
+
+jobs:
+  run:
+    runs-on: ubuntu-latest              # hosted; self-hosted: [self-hosted, factory]
+    timeout-minutes: 60
+    # Only with a dedicated build slot (design.dedicated_slot): serialise runs across tickets.
+    # concurrency: { group: factory-build-slot, cancel-in-progress: false }
+    steps:
+      # In-repo factory: the product repo is the workspace (config/repos.txt: `.|-|main`).
+      # Separate factory repo: add `with: { path: factory }`; prepare clones the product repos.
+      - uses: actions/checkout@v4
+
+      - name: clean run dir             # self-hosted runners keep the workspace between runs
+        run: rm -rf .factory && mkdir -p .factory/logs .factory/stages
+
+      # Toolchains for the product's build and tests (from assess.languages), e.g.:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4     # also needed for the OpenCode CLI
+        with: { node-version: "22" }
+
+      # The factory scripts (report, factory-check, result validation) need python3 + PyYAML.
+      - name: install factory tools
+        run: python3 -m pip install --quiet pyyaml
+
+      # Product dependencies: copy from the product CI, e.g.
+      # - name: install product dependencies
+      #   run: npm ci                     # or: pip install -e ".[dev]"
+
+      - name: install agent runtime     # pin the version; check your runtime's docs
+        run: npm install -g opencode-ai  # Claude Code: @anthropic-ai/claude-code; Codex: @openai/codex
+
+      - name: intake                    # verify ticket, extract one spec block, validate, snapshot
+        env:
+          TRACKER_TOKEN: ${{ secrets.TRACKER_TOKEN }}
+        run: $FACTORY_DIR/runner/intake.sh "$TICKET" "$MODE"
+
+      - name: prepare                   # owner marker, repos at base, base SHAs, agent configs
+        env:
+          GIT_READ_TOKEN: ${{ secrets.GIT_READ_TOKEN }}
+        run: $FACTORY_DIR/runner/prepare.sh
+
+      - name: rework-collect            # rework only: unresolved PR/MR threads -> .factory/threads.json
+        if: inputs.mode == 'rework'
+        env:
+          GIT_READ_TOKEN: ${{ secrets.GIT_READ_TOKEN }}
+        run: $FACTORY_DIR/runner/rework-collect.sh
+
+      # MODEL_API_KEY reaches only these steps; lib/agent.sh passes it to the agent's environment
+      # and the runtime config references it via env ({env:MODEL_API_KEY}); never written to a file.
+      - name: implement                 # agent session; no git write access, no other tokens
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: $FACTORY_DIR/runner/implement.sh
+
+      - name: build                     # fast gates, build, unit tests; failures -> fix rounds
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: $FACTORY_DIR/runner/build.sh --max-fix-rounds 2
+
+      - name: verify                    # slow gates: integration, device/e2e tests; failures -> fix rounds
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: $FACTORY_DIR/runner/verify.sh --max-fix-rounds 2
+
+      - name: review                    # read-only reviewer; blocking findings -> review-fix rounds
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+        run: $FACTORY_DIR/runner/review.sh --max-fix-rounds "${REVIEW_MAX_FIX_ROUNDS:-2}"
+
+      - name: deliver                   # secret scan, branch per repo, push, open/update PR; never merge
+        env:
+          GIT_BOT_TOKEN: ${{ secrets.GIT_BOT_TOKEN }}
+        run: $FACTORY_DIR/runner/deliver.sh
+
+      - name: report                    # run record: spec hash, stages, cost, outcome, failure category
+        if: always()
+        env:
+          # Hosted runners are ephemeral: copy the record to durable storage (factory-observability),
+          # e.g. 'aws s3 cp --recursive {dir} s3://<bucket>/records/{month}/{id}/'; empty = artifacts only.
+          RECORDS_UPLOAD_CMD: ${{ vars.RECORDS_UPLOAD_CMD }}
+        run: $FACTORY_DIR/runner/report.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run-record-${{ inputs.ticket }}-${{ github.run_id }}
+          include-hidden-files: true    # .factory/ is a hidden directory
+          retention-days: 90            # answers observability.retention_records
+          path: |
+            .factory/run.json
+            .factory/mode
+            .factory/stages/
+            .factory/sessions/
+            .factory/evidence/
+            .factory/spec.yaml
+            .factory/result.yaml
+            .factory/review.yaml
+            .factory/logs/

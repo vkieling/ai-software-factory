@@ -1,0 +1,71 @@
+# Result file schema (.factory/result.yaml), written by the agent at the end of every session.
+# JSON Schema expressed in YAML. Validate with the same code delivery uses to read it, and give
+# the agent a command that runs that validation: `factory-check result` (runner/lib/checks.sh
+# check_result, also run by deliver.sh). See docs/06-agent-instructions.md.
+$schema: "https://json-schema.org/draft/2020-12/schema"
+title: Factory result file
+type: object
+required: [status, summary, repos_changed, verification]
+additionalProperties: false
+properties:
+  status:
+    enum: [done, blocked]
+  kind:
+    description: Only when the work is of another task type than the spec's kind (intake fills a missing kind from FACTORY_DEFAULT_KIND).
+    enum: [feature, bugfix, test, docs]   # add your recipe types
+  summary:
+    description: >
+      One paragraph. First sentence imperative, under ~60 characters; it becomes the commit
+      subject (shortened to 60 incl. the type(scope) prefix) and PR/MR title. No references to .factory/ files.
+    type: string
+    minLength: 1
+  repos_changed:
+    type: array
+    items: { type: string }
+  assumptions:
+    description: Decisions about the change a reviewer should check. Not environment facts.
+    type: array
+    items: { type: string }
+  acceptance_inferred:
+    description: Criteria derived from the goal when the spec lacks them. Behaviour, not tests.
+    type: array
+    maxItems: 3
+    items: { type: string }
+  verification:
+    description: >
+      One entry per check with its final result. Exclude checks the pipeline runs after the
+      agent; no not-run entries for them.
+    type: array
+    items:
+      type: object
+      required: [command, result]
+      additionalProperties: false
+      properties:
+        command: { type: string }
+        result: { enum: [passed, failed, not-run] }
+        note: { type: string }
+  contract_changes:
+    description: Contract/interface/permission files touched.
+    type: array
+    items: { type: string }
+  blocked_reason:
+    description: Required when status is blocked; what exactly is missing.
+    type: [string, "null"]
+  followups:
+    description: Work noticed but left out of scope, and environment problems that matter.
+    type: array
+    items: { type: string }
+  review_responses:
+    description: Rework only. One entry per review thread given in the prompt.
+    type: array
+    items:
+      type: object
+      required: [thread, status, reply]
+      additionalProperties: false
+      properties:
+        thread: { type: string }
+        status: { enum: [done, not-changed] }
+        reply: { type: string }
+allOf:
+  - if: { properties: { status: { const: blocked } } }
+    then: { required: [blocked_reason], properties: { blocked_reason: { type: string, minLength: 1 } } }

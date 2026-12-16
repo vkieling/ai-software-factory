@@ -1,0 +1,26 @@
+# Factory run: GitLab CI parent (trigger) job. Install as <factory>/ci/factory-run.yml and add to
+# the project's .gitlab-ci.yml (separate factory repo: to its own .gitlab-ci.yml):
+#
+#   include:
+#     - local: <factory>/ci/factory-run.yml
+#
+# Launch: "Run pipeline" (or the API) with variable TICKET=<key> [MODE=rework] [FACTORY_DRY_RUN=1].
+# This file adds ONE job and no `workflow:`, `stages:` or `default:` keys, so it never changes how
+# the product's own CI runs. The stages run in a child pipeline (gitlab-ci-stages.yml ->
+# <factory>/ci/factory-stages.yml); the trigger job holds the build slot (resource_group) for the
+# whole child pipeline (`strategy: depend`). See docs/03-runners.md.
+# Product jobs also run on a pipeline started with TICKET; to skip them there, give them
+# `rules: [{ if: $TICKET, when: never }, ...]` (a product CI change: agree it with its owners).
+
+factory-run:
+  stage: test                        # any stage of the product pipeline (default stages include test)
+  needs: []                          # start at once; don't wait for or depend on product jobs
+  rules:
+    - if: $TICKET                    # only manual/API/scheduled launches with a ticket
+  resource_group: factory-build-slot # one factory run at a time (drop without a dedicated slot)
+  trigger:
+    include: factory/ci/factory-stages.yml   # <factory>/ci/factory-stages.yml, repo-relative
+    strategy: depend
+    forward:
+      yaml_variables: true
+      pipeline_variables: true       # TICKET, MODE, FACTORY_DRY_RUN from the launch

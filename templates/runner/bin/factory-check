@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# factory-check — run the factory's gate checks yourself, the same code the pipeline runs.
+# Owner: factory-gates. prepare.sh puts <factory>/bin on the agent's PATH.
+#
+#   factory-check checks   cheap diff checks: format (auto-fix), hygiene, lint on changed lines
+#   factory-check build    everything build.sh gates on (BUILD_CHECKS): checks, build, unit tests
+#   factory-check test     slow suites verify.sh runs (VERIFY_CHECKS); "skipped" if there are none
+#   factory-check result   validate .factory/result.yaml (schema + common.md rules)
+#
+# Run from anywhere inside the workspace (FACTORY_WS overrides). One summary line per check;
+# full logs in .factory/evidence/. Exit 0 all passed, 1 a check failed, 3 environment problem
+# (missing tool, network): report it in followups, don't change code for it.
+set -uo pipefail
+B="$(cd "$(dirname "$0")" && pwd)"
+L="$B/../runner/lib"; [ -d "$L" ] || L="$B/../lib"     # <factory>/bin or templates/runner/bin
+if [ -z "${FACTORY_WS:-}" ]; then
+  d="$PWD"; while [ "$d" != / ] && [ ! -d "$d/.factory" ]; do d="$(dirname "$d")"; done
+  [ -d "$d/.factory" ] && FACTORY_WS="$d" || FACTORY_WS="$PWD"
+fi
+export FACTORY_WS
+# shellcheck source=../runner/lib/checks.sh
+. "$L/checks.sh"
+
+run_list() {
+  local c rc=0 one
+  for c in "$@"; do
+    one=0; "check_$c" || one=$?
+    [ "$one" -gt "$rc" ] && rc=$one
+  done
+  return "$rc"
+}
+
+case "${1:-build}" in
+  checks) run_list format hygiene lint ;;
+  # shellcheck disable=SC2086
+  build) run_list $BUILD_CHECKS ;;
+  test)
+    if [ -z "$VERIFY_CHECKS" ]; then echo "test: skipped (no slow suites)"; exit 0; fi
+    # shellcheck disable=SC2086
+    run_list $VERIFY_CHECKS ;;
+  result) check_result ;;
+  -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "usage: factory-check checks|build|test|result" >&2; exit 2 ;;
+esac
